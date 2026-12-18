@@ -3,8 +3,8 @@ import { AccountStore, MaxAvatarChars, newAccountID, withAccountLock, type Accou
 import { connectBridge, openBrowser, validateBridge, type BrowserBridge } from './browser';
 import { delay, Page } from './cdp';
 import * as scripts from './page-scripts';
-import { readDraft } from './draft';
-import { writeProjectJSON } from './files';
+import { buildDirectDraft, readDraft } from './draft';
+import { writeDataJSON, writeProjectJSON } from './files';
 import { AlreadyPublished, canResume, editorHoldsFilm, preparePage, type Progress } from './prepare';
 
 export interface Request {
@@ -25,7 +25,9 @@ async function fetchAvatar(raw: string): Promise<string> {
   const dataURL = `data:${type};base64,${bytes.toString('base64')}`;
   return dataURL.length <= MaxAvatarChars ? dataURL : '';
 }
-const defaults = { open: openBrowser, page: Page.create, draft: readDraft, prepare: preparePage, avatar: fetchAvatar, sleep: delay, bridge: connectBridge, loginTimeout: 10 * 60_000 };
+const defaults = { open: openBrowser, page: Page.create, draft: readDraft, directDraft: buildDirectDraft, prepare: preparePage, avatar: fetchAvatar, sleep: delay, bridge: connectBridge, loginTimeout: 10 * 60_000 };
+export type Deps = Omit<typeof defaults, 'directDraft'> & { directDraft?: typeof buildDirectDraft };
+const allowedParams = new Set(['account', 'again', 'video', 'cover', 'title', 'content', 'tags']);
 function object(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw Error('插件输入必须是 JSON 对象');
   return value as Record<string, unknown>;
@@ -34,13 +36,27 @@ function parameter(value: unknown, label: string): string {
   if (typeof value !== 'string' || !value.trim() || value.length > 500) throw Error(`${label}无效`);
   return value;
 }
+function optionalString(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim() !== '' ? value : undefined;
+}
+function isAgain(value: unknown): boolean {
+  return value === true || value === '1' || value === 'true';
+}
 export function validateRequest(raw: unknown): Request {
   const r = object(raw);
   if (typeof r.data_dir !== 'string' || !path.isAbsolute(r.data_dir)) throw Error('data_dir 需要绝对路径');
   if (typeof r.project_root !== 'string' || (r.project_root !== '' && !path.isAbsolute(r.project_root))) throw Error('project_root 需要绝对路径');
   const params = object(r.params ?? {}), settings = object(r.settings ?? {});
-  for (const key of Object.keys(params)) if (!['account', 'again'].includes(key)) throw Error(`不支持参数 ${key}；插件不会自动发布`);
-  for (const value of Object.values(params)) if (typeof value !== 'string' || value.length > 500) throw Error('参数需要字符串');
+  for (const [key, value] of Object.entries(params)) {
+    if (!allowedParams.has(key)) throw Error(`不支持参数 ${key}；插件不会自动发布`);
+    if (key === 'again') {
+      if (typeof value === 'boolean') continue;
+      if (typeof value === 'string' && value.length <= 20 && !value.includes('\0')) continue;
+      throw Error('参数 again 需要布尔值或字符串');
+    }
+    const maxLen = key === 'content' ? 10_000 : (key === 'video' || key === 'cover') ? 4096 : (key === 'title' || key === 'tags') ? 2000 : 500;
+    if (typeof value !== 'string' || value.length > maxLen || value.includes('\0')) throw Error(`参数 ${key} 需要字符串`);
+  }
   const browser = r.browser === undefined ? undefined : validateBridge(r.browser);
   return { project_root: r.project_root, data_dir: r.data_dir, params, settings, browser };
 }
@@ -62,17 +78,33 @@ function pageAccounts(accounts: Account[]) {
   return accounts.map(a => ({ id: a.id, name: a.name, created_at: a.created_at, ...(a.avatar ? { avatar: a.avatar } : {}) }));
 }
 
-export async function runOperation(operation: string, raw: unknown, progress: Progress = () => {}, deps = defaults): Promise<Result> {
+export async function runOperation(operation: string, raw: unknown, progress: Progress = () => {}, deps: Deps = defaults): Promise<Result> {
   const request = validateRequest(raw);
   if (!operations.includes(operation)) throw Error('不支持这个操作；插件只上传填表，不提交发布');
   const { project_root: root, params } = request;
+  const directVideo = optionalString(params.video);
   const store = new AccountStore(request.data_dir);
   let account: Account | undefined;
-  if (!root && operation === 'prepare') throw Error('要在项目里进行：先在片场打开这个项目');
+  if (!root && operation === 'prepare' && !directVideo) throw Error('请先打开片场项目，或直接传入视频路径（video）进行独立上传');
   const update = (result: Result) => {
-    if (!root || operation === 'accounts') return;
-    writeProjectJSON(root, 'production/xiaohongshu/latest.json', { status: result.status, message: result.message, ...(result.account ? { account: { id: result.account.id, name: result.account.name } } : {}), ...(result.warnings ? { warnings: result.warnings } : {}), operation, updated_at: new Date().toISOString() });
-    if (operation === 'prepare') writeProjectJSON(root, 'production/xiaohongshu/state.json', { ...result, updated_at: new Date().toISOString() });
+    if (operation === 'accounts') return;
+    const now = new Date().toISOString();
+    if (root) {
+      writeProjectJSON(root, 'production/xiaohongshu/latest.json', { status: result.status, message: result.message, ...(result.account ? { account: { id: result.account.id, name: result.account.name } } : {}), ...(result.warnings ? { warnings: result.warnings } : {}), operation, updated_at: now });
+      if (operation === 'prepare') writeProjectJSON(root, 'production/xiaohongshu/state.json', { ...result, updated_at: now });
+      return;
+    }
+    if (operation === 'prepare') {
+      const { account: acc, ...state } = result;
+      writeDataJSON(request.data_dir, 'standalone-state.json', {
+        ...state,
+        ...(acc ? { account: { id: acc.id, name: acc.name } } : {}),
+        ...(directVideo ? { video: directVideo } : {}),
+        mode: 'projectless',
+        operation,
+        updated_at: now,
+      });
+    }
   };
   try {
     if (operation === 'accounts') {
@@ -88,7 +120,17 @@ export async function runOperation(operation: string, raw: unknown, progress: Pr
       const result = { status: 'removed', message: `已移除「${account.name}」` }; update(result); return result;
     }
     const result = await withAccountLock(store.profile(account.id), async (): Promise<Result> => {
-      const draft = operation === 'prepare' ? await deps.draft(root) : null;
+      const draft = operation !== 'prepare'
+        ? null
+        : directVideo
+          ? await (deps.directDraft ?? buildDirectDraft)({
+              video: directVideo,
+              cover: optionalString(params.cover),
+              title: optionalString(params.title),
+              content: typeof params.content === 'string' ? params.content : undefined,
+              tags: typeof params.tags === 'string' ? params.tags : undefined,
+            })
+          : await deps.draft(root);
       progress(0.05, `正在打开「${account!.name}」的小红书窗口`);
       const browser = await deps.open(store.profile(account!.id), { bridge: request.browser, account: account!.id, label: account!.name, hint: draft ? '请检查账号与内容，发布由你确认' : '这是这个账号的小红书窗口' });
       try {
@@ -115,7 +157,7 @@ export async function runOperation(operation: string, raw: unknown, progress: Pr
             if (masked && !paused) mask(message, fraction);
           }, {
             resume,
-            again: params.again === '1',
+            again: isAgain(params.again),
             onUpload: () => { store.recordUpload(account!.id, draft.videoHash); mask('正在上传视频', 0.2); },
             onPause: () => { paused = true; if (masked) void browser.idle?.().catch(() => {}); },
             onResume: () => { paused = false; if (masked) mask(lastMessage, lastFraction); },
@@ -143,7 +185,7 @@ export async function runOperation(operation: string, raw: unknown, progress: Pr
  * 登录：给新账号开一个独立的网页存储，打开小红书，等用户在片场里的页面登录好，读出昵称与头像记下来，再把页面关掉回到片场。
  * 用户点「返回片场」收起页面、或十分钟没登录，就当不登了，新开的存储一起删掉。
  */
-async function login(request: Request, store: AccountStore, progress: Progress, deps: typeof defaults): Promise<Result> {
+async function login(request: Request, store: AccountStore, progress: Progress, deps: Deps): Promise<Result> {
   const id = newAccountID();
   progress(0.05, '正在打开小红书登录页');
   const browser = await deps.open('', { bridge: request.browser, account: id, label: '登录', hint: '请在下方登录小红书，登录后会自动回到片场' });

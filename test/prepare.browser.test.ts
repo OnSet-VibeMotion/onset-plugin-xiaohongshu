@@ -496,5 +496,5 @@ it('插件页面：成片已经发过时显示「仍然上传」，点了带 aga
   await page.click('#again');
   await page.waitFor(() => (document.querySelector('#again') as HTMLElement).hidden, 5000);
   await page.waitFor(() => (window as any).calls.length === 2, 5000);
-  expect(await page.evaluate(() => (window as any).calls.map((c: any) => c.params))).toEqual([{ account: 'a' }, { account: 'a', again: '1' }]);
+  expect(await page.evaluate(() => (window as any).calls.map((c: any) => c.params))).toEqual([{ account: 'a' }, { account: 'a', again: true }]);
 });
